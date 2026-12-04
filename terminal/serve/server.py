@@ -4932,7 +4932,16 @@ class Service:
 
     def _read_tokenizer(self, tokenizer) -> None:
         """What the model's tokenizer says of the model: the texts that stay text inside a message, the tokens that
-        end a reply, and how it writes a tool call."""
+        end a reply, and how it writes a tool call.
+
+        A model switch comes through here too (switch_model()): the prompts and renderings kept for the model it leaves
+        were made by that model's tokenizer and template, and their keys name neither, so they cannot be handed to this
+        one -- a prompt the earlier model had encoded came back to the new one as "a token id is outside the
+        vocabulary" (the caches below are 0.2.20-poly.9's; no upstream test switches models under them)."""
+        with self._prompt_cache_lock:   # made in __init__ before this call, and by every model's request since
+            for kept in (self._exact_prompt_cache, self._render_inc_cache, self._tpl_const_cache):
+                if isinstance(kept, dict):
+                    kept.clear()
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
