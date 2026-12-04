@@ -39,9 +39,14 @@ uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+int g_trunk_layers = -1;                // set_trunk_layers; -1: the file's blocks are all trunk layers
 bool in_range(const std::string& name) {
-    if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
+    if (name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
+    // an in-file MTP block's tensors (blk.<n_layers>..) are not trunk layers: the pack does not hold them and no
+    // reader asks for them (the drafter's do, through their own file)
+    if (g_trunk_layers >= 0 && l >= g_trunk_layers) return false;
+    if (g_layer_lb < 0) return true;
     return l >= g_layer_lb && l < g_layer_le;
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
@@ -248,7 +253,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                    tensor.shape.size() == 2 && in_range(tensor.name))
                     out.insert(tensor.name);
         }
         return true;
@@ -259,6 +264,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+void NativeDense::set_trunk_layers(int64_t n) { g_trunk_layers = n > 0 && n < (1 << 20) ? (int) n : -1; }
 // The byte walk `load` does for the layers [lb, le), without the allocations: the same filters in the same order,
 // reading the GGUF headers and the canonical table only, so it needs no device.  A later stage's projections are not
 // on the card when the split search prices that stage, and `load` runs one cudaMalloc per matrix (#1238).  The two
@@ -272,6 +278,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         auto in_stage = [&](const std::string& name) {   // a blk.<l>. tensor of layers [lb, le); the rest belongs to every stage
             if (name.rfind("blk.", 0) != 0) return true;
             const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+            if (g_trunk_layers >= 0 && l >= g_trunk_layers) return false;   // an in-file MTP block: not a trunk layer
             return l >= lb && l < le;
         };
         for (const auto& path : shards) {

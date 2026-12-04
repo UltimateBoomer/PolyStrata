@@ -36,6 +36,10 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// The trunk's layer count: tensors of `blk.<n>.*` at or past it are an in-file MTP block's (a Qwen4 model carries
+    /// one after its trunk) and no reader of this engine asks for them, so they are neither uploaded nor priced.
+    /// Process-wide, set once from the model's geometry before any load; -1 (unset) = every block is a trunk layer.
+    static void set_trunk_layers(int64_t n);
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, each matrix rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
     /// hyper-connection rows `load` copies too) - reading the GGUF headers and `table`

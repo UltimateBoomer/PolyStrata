@@ -369,11 +369,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.  A
     fused same-input projection becomes its two halves (fused_halves): row ranges of the same tensor, so nothing is
     re-quantized - a half the engine reads as BF16 is dequantized from those rows like any other non-native tensor.
-    An in-file MTP block's non-expert tensors stay in the index (the engine reads them from the GGUF like any other
-    native projection and never runs them); its expert tensors are left out, as `expert_layout` packs the trunk only."""
+    An in-file MTP block (blk.<block_count> of a Qwen4-35B-A3B file) is not packed at all: the engine reads the trunk
+    (NativeDense::set_trunk_layers), so a row for one of its tensors would be a row nothing serves."""
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or not in_trunk(model, t.name):
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
