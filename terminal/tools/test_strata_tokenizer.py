@@ -420,7 +420,11 @@ class PreTokenizerType(unittest.TestCase):
 
     def test_unknown_types_are_refused_with_the_name(self):
         self.assertEqual(ST.pre_tokenizer_kind("joyai-llm"), "poly")     # PolyStrata: DeepSeek V4 Flash's, split by its own rule
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
+        # qwen4 (Qwen4-35B-A3B): llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges, so the name is known here
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "poly")
+        self.assertTrue(ST.Tokenizer([chr(i) for i in range(4)], [], None, "qwen4").ignore_merges)
+        self.assertEqual(ST.Tokenizer([chr(i) for i in range(4)], [], None, "qwen4").pre_pattern, ST.QWEN35_PATTERN)
+        for p in ("qwen3", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -435,7 +439,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen3")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -448,6 +452,13 @@ class PreTokenizerType(unittest.TestCase):
             ok = ST.Tokenizer.from_gguf(w.write(Path(d) / "y.gguf"))
             self.assertEqual(ok.pre, "qwen35")
             self.assertEqual(ok.encode("ab"), [2])
+            # the Qwen4 name: accepted, and its split rule + ignore_merges are the qwen35 ones (llama.cpp's mapping)
+            w.add("tokenizer.ggml.pre", "qwen4")
+            w.add("tokenizer.ggml.tokens", ["a", "b", "ab"], "array:string")
+            w.add("tokenizer.ggml.merges", ["a b"], "array:string")
+            q4 = ST.Tokenizer.from_gguf(w.write(Path(d) / "z.gguf"))
+            self.assertEqual(q4.pre, "qwen4")
+            self.assertTrue(q4.ignore_merges)
 
     def test_accepted_types_split_as_before(self):
         rnd = random.Random(7)

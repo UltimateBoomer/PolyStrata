@@ -106,6 +106,14 @@ def needs_bf16(name: str, type_name: str) -> bool:
     return form_of(name) == "BF16"
 
 
+def is_native(name: str, type_name: str) -> bool:
+    """Quantized and read straight from the GGUF (not through dense.bin): no FORM entry for the tensor, or the PLE
+    key in one of the encodings the engine's native PLE kernel takes."""
+    form = form_of(name)
+    return type_name not in FLOAT and (form is None or (
+        name == "blk.1.ple_key.weight" and type_name in NATIVE_PLE_KEY))
+
+
 def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
     """The tensor's values as float32 (float types exactly, quantized ones through tools/strata_quants.py)."""
     if type_name == "F32":
@@ -142,6 +150,35 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
     return h
 
 
+def trunk_of_md(md: dict):
+    """block_count minus any in-file MTP blocks: the layers the engine loads, so the layers a pack holds (a
+    Qwen4-35B-A3B file is 40 trunk layers plus blk.40, and the engine reads the trunk).  None when the file does not
+    say how many blocks it has (a header-only fixture)."""
+    arch = md.get("general.architecture")
+    blocks = md.get(str(arch) + ".block_count") if isinstance(arch, str) else None
+    if not isinstance(blocks, int) or isinstance(blocks, bool):
+        return None
+    nextn = md.get(str(arch) + ".nextn_predict_layers") or 0
+    if not isinstance(nextn, int) or isinstance(nextn, bool) or nextn < 0:
+        raise ValueError("nextn_predict_layers is not a count")
+    return max(1, int(blocks) - int(nextn))
+
+
+def model_trunk(model):
+    """The trunk of `model`, or None: a Model a test builds from tensor directories alone has no metadata at all."""
+    t = getattr(model, "trunk", None)
+    if t is not None:
+        return t
+    md = getattr(model, "metadata", None)
+    return trunk_of_md(md) if isinstance(md, dict) else None
+
+
+def in_trunk(model, name: str) -> bool:
+    m = re.match(r"blk\.(\d+)\.", name)
+    t = model_trunk(model)
+    return t is None or m is None or int(m.group(1)) < t
+
+
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
@@ -170,6 +207,14 @@ class Model:
                 if t.name in self.where:
                     raise ValueError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, mm, p)
+        self.metadata = self.files[0].metadata
+        self.trunk = self._trunk()
+
+    def _trunk(self):
+        return model_trunk(self)
+
+    def in_trunk(self, name: str) -> bool:
+        return in_trunk(self, name)
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
@@ -228,6 +273,49 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
+# The reference GGUF conversion of the Qwen4 family writes four pairs of projections that read the same input as ONE
+# weight [a | b], a's rows first (llama.cpp conversion/qwen4exp.py, `_SHARED_INPUT_MERGES`; the runtime views in
+# src/models/qwen4exp.cpp).  The engine keeps them apart, and a GGUF row is contiguous, so each half is a ROW RANGE of
+# the same tensor: nothing is re-quantized.
+FUSED_HALVES = {
+    "attn_qkv_gate": ("attn_qkv", "attn_gate"),          # [qkv | z]: z is what attn_gate holds
+    "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
+    "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject"),
+    "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject"),
+}
+
+
+def fused_halves(name: str, shape, md: dict):
+    """A fused same-input projection -> [(derived name, first row, rows)] in file order, or None.  The row counts come
+    from the file's own metadata, and the two halves must account for every row of the fused tensor."""
+    parts = name.rsplit(".", 2)
+    if len(parts) != 3:
+        return None
+    stem, suffix, tail = parts
+    if suffix not in FUSED_HALVES:
+        return None
+    p = "qwen4exp."
+
+    def num(key: str) -> int:
+        v = md.get(p + key)
+        if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+            raise ValueError(f"{name}: the file has no usable {p}{key}, so its two halves cannot be split")
+        return int(v)
+
+    a, b = FUSED_HALVES[suffix]
+    rows = int(shape[1])
+    if suffix == "attn_qkv_gate":
+        first = (a, rows - num("ssm.state_size") * num("ssm.time_step_rank"))
+    elif suffix == "ssm_beta_alpha":
+        first = (a, num("ssm.time_step_rank"))
+    else:
+        first = (a, num("hyper_connection.low_rank"))
+    second = (b, rows - first[1])
+    if first[1] <= 0 or second[1] <= 0:
+        raise ValueError(f"{name}: the halves would hold {first[1]} and {second[1]} of its {rows} rows")
+    return [(f"{stem}.{s}.{tail}", row, n) for (s, n), row in ((first, 0), (second, first[1]))]
+
+
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
@@ -278,7 +366,11 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
-    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF.  A
+    fused same-input projection becomes its two halves (fused_halves): row ranges of the same tensor, so nothing is
+    re-quantized - a half the engine reads as BF16 is dequantized from those rows like any other non-native tensor.
+    An in-file MTP block's non-expert tensors stay in the index (the engine reads them from the GGUF like any other
+    native projection and never runs them); its expert tensors are left out, as `expert_layout` packs the trunk only."""
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
@@ -286,15 +378,21 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        halves = fused_halves(name, t.shape, model.metadata)
+        if halves is not None:
+            if t.type_name in FLOAT:
+                print(f"{name} is {t.type_name}: a fused projection must be quantized for tools/iq_pack.py to split it")
+                return 1
+            row = t.expected_bytes() // int(t.shape[1])
+            for half, first, rows in halves:
+                todo.append((half, t.type_name, [int(t.shape[0]), rows], is_native(half, t.type_name), g, t, mm, p,
+                             first * row, (first + rows) * row))
+            continue
+        todo.append((name, t.type_name, [int(x) for x in t.shape], is_native(name, t.type_name), g, t, mm, p, None, None))
     # refused before anything is written: the previous pack stays as it was
+    for name, type_name, _shape, native, *_ in todo:
+        if type_name not in FLOAT and not native and not compat_bf16:
+            problems.append(f"{name} is {type_name}, but the engine requires {form_of(name)}; use --compat-bf16")
     if problems:
         for m in problems[:8]:
             print(m)
@@ -305,16 +403,18 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        for name, type_name, shape, native, g, t, mm, p, lo, hi in todo:
+            ne0 = shape[0]
+            ne1 = shape[1] if len(shape) > 1 else 0
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if lo is not None:
+                raw = raw[lo:hi]
             try:
-                got = convert(name, t.type_name, raw, compat_bf16)
+                got = convert(name, type_name, raw, compat_bf16)
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -440,7 +540,13 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    # the trunk only: an in-file MTP block's expert tensors (Qwen4-35B-A3B's blk.40) are never read by the engine,
+    # so packing them would only cost experts.bin space and an expert layer the split planner must price
+    trunk = model_trunk(model)
+    n_layers = trunk if trunk is not None else 1 + max(int(n.split(".")[1]) for n in exps)
+    if n_layers > 1 + max(int(n.split(".")[1]) for n in exps):
+        return "the trunk has %d layers, but the last expert tensor is blk.%d" % (
+            n_layers, max(int(n.split(".")[1]) for n in exps))
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

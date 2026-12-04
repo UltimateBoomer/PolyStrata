@@ -166,7 +166,10 @@ PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name
                 "qwen2": QWEN2_PATTERN, "inkling2": GPT4O_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
-IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2")
+# `qwen4` (Qwen4-35B-A3B): llama.cpp's src/llama-vocab.cpp maps the name to QWEN35's pattern WITH ignore_merges
+# (LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges = true), and the vocabulary and merges are Flash-Next's to the byte, so
+# the name is all that differs.  Keeping it out of this list is what made a Qwen4 file "an unknown pre-tokenizer".
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 

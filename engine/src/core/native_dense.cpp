@@ -209,6 +209,36 @@ struct Pending {
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
 };
+
+// The reference GGUF conversion of this family writes four pairs of projections that read the same input as ONE
+// weight [a | b], a's rows first (llama.cpp conversion/qwen4exp.py `_SHARED_INPUT_MERGES`; the runtime views in
+// src/models/qwen4exp.cpp: build_qkvz, the beta/alpha views, build_hc_mix's `n_lo = ne1 - hc`).  The engine keeps
+// them apart - the kernels take one matrix each - and a GGUF row is contiguous, so the split is a ROW RANGE and
+// never a conversion: rows [0, first_ne1) are the first tensor and the rest are the second.
+struct FusedSplit {
+    const char* source;   ///< the fused tensor's suffix
+    const char* first;    ///< the suffix of the rows [0, first_ne1)
+    const char* second;   ///< the suffix of the rows that follow
+};
+constexpr FusedSplit kFusedSplits[] = {
+    {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight"},
+    {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight"},
+    {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight"},
+    {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight"},
+};
+
+const FusedSplit* fused_split_of(const std::string& name) {
+    for (const FusedSplit& s : kFusedSplits) {
+        const size_t n = std::strlen(s.source);
+        if (name.size() > n && name.compare(name.size() - n, n, s.source) == 0) return &s;
+    }
+    return nullptr;
+}
+
+/// "blk.7.attn_qkv_gate.weight" + ".attn_qkv_gate.weight" + ".attn_qkv.weight" -> "blk.7.attn_qkv.weight"
+std::string fused_half_name(const std::string& source, const char* source_suffix, const char* half_suffix) {
+    return source.substr(0, source.size() - std::strlen(source_suffix)) + half_suffix;
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -260,6 +290,28 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     }
                 }
                 if (!eligible(tensor, include_ple_key)) continue;
+                if (const FusedSplit* sp = fused_split_of(tensor.name)) {   // one GGUF tensor, two weights (kFusedSplits)
+                    if (!in_stage(tensor.name) || tensor.shape.size() != 2) continue;
+                    const auto first = table.table_.find(fused_half_name(tensor.name, sp->source, sp->first));
+                    const auto second = table.table_.find(fused_half_name(tensor.name, sp->source, sp->second));
+                    if (first == table.table_.end() || second == table.table_.end()) {
+                        err = "native dense: " + tensor.name + " is a fused projection and the pack does not carry its " +
+                              "halves: regenerate it with tools/iq_pack.py";
+                        return false;
+                    }
+                    if (first->second.ne0 != (int64_t) tensor.shape[0] || second->second.ne0 != (int64_t) tensor.shape[0] ||
+                        first->second.ne1 <= 0 || second->second.ne1 <= 0 ||
+                        first->second.ne1 + second->second.ne1 != (int64_t) tensor.shape[1]) {
+                        err = "native dense: " + tensor.name + " does not match the pack's halves";
+                        return false;
+                    }
+                    if (strata::kernels::native_mmvq_supported(tensor.type))
+                        for (const auto& it : {first, second})
+                            if (it->second.quantized())
+                                total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(
+                                    tensor.type, (int) tensor.shape[0], (int) it->second.ne1));
+                    continue;
+                }
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                     if (l < lb || l >= le) continue;
@@ -300,6 +352,29 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         return false;
     }
 }
+bool NativeDense::add_fused_skip(const std::string& pack_dir, const std::vector<std::string>& shards,
+                                 std::set<std::string>& skip, std::string& err) {
+    try {
+        for (const auto& path : shards) {
+            const strata::GgufFile gguf(path);
+            for (const auto& tensor : gguf.tensors()) {
+                const FusedSplit* sp = fused_split_of(tensor.name);
+                if (sp == nullptr) continue;
+                for (const char* half : {sp->first, sp->second}) {
+                    const std::string name = fused_half_name(tensor.name, sp->source, half);
+                    int code_bits = -1;
+                    if (!WeightTable::index_code_bits(pack_dir, name, code_bits, err)) return false;
+                    if (code_bits > 0) skip.insert(name);   // quantized: `load` uploads it from the row range
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native dense: ") + error.what();
+        return false;
+    }
+}
+
 bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set<std::string>& skip,
                                            std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
@@ -519,6 +594,78 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+            }
+            // ---- the fused projections: one GGUF tensor, two weights (kFusedSplits).  A half the pack holds as a
+            // float (`ssm_beta`/`ssm_alpha`, `hc_*_down`/`hc_*_inject`: BF16 in dense.bin) is already loaded and is not
+            // touched here; a quantized half is uploaded from its row range of the fused tensor.
+            for (const auto& tensor : gguf.tensors()) {
+                const FusedSplit* sp = fused_split_of(tensor.name);
+                if (sp == nullptr || outside(tensor.name)) continue;
+                if (tensor.name.rfind("blk.", 0) == 0 && !in_range(tensor.name)) continue;
+                if (tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > (uint64_t) INT_MAX ||
+                    tensor.shape[1] == 0 || tensor.shape[1] > (uint64_t) INT_MAX) {
+                    err = "native dense: fused projection " + tensor.name + " is not a matrix"; return false;
+                }
+                const std::string first_name = fused_half_name(tensor.name, sp->source, sp->first);
+                const std::string second_name = fused_half_name(tensor.name, sp->source, sp->second);
+                const auto first = table.table_.find(first_name);
+                const auto second = table.table_.find(second_name);
+                if (first == table.table_.end() || second == table.table_.end()) {
+                    err = "native dense: " + tensor.name + " is a fused projection and the pack carries no " +
+                          (first == table.table_.end() ? first_name : second_name) +
+                          ": regenerate the pack with tools/iq_pack.py";
+                    return false;
+                }
+                const int64_t ne0 = (int64_t) tensor.shape[0];
+                if (first->second.ne0 != ne0 || second->second.ne0 != ne0 || first->second.ne1 <= 0 ||
+                    second->second.ne1 <= 0 ||
+                    first->second.ne1 + second->second.ne1 != (int64_t) tensor.shape[1]) {
+                    err = "native dense: " + tensor.name + " is [" + std::to_string(tensor.shape[0]) + ", " +
+                          std::to_string(tensor.shape[1]) + "] but the pack's halves are [" +
+                          std::to_string(first->second.ne0) + ", " + std::to_string(first->second.ne1) + "] and [" +
+                          std::to_string(second->second.ne0) + ", " + std::to_string(second->second.ne1) + "]";
+                    return false;
+                }
+                bool quantized = false;
+                for (const auto& it : {first, second}) {
+                    if (!it->second.quantized()) continue;
+                    quantized = true;
+                    if (it->second.native_data) { err = "native dense: override already attached"; return false; }
+                }
+                if (!quantized) continue;
+                if (!strata::kernels::native_mmvq_supported(tensor.type)) {
+                    err = "native dense: the fused projection " + tensor.name + " is " +
+                          strata::ggml_type_name((uint32_t) tensor.type) +
+                          ", which the native read does not take: tools/iq_pack.py must write its halves in the engine's form";
+                    return false;
+                }
+                const uint64_t row = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ne0, 1);
+                const int64_t layer = layer_of(tensor.name);
+                for (int half = 0; half < 2; ++half) {
+                    const auto it = half == 0 ? first : second;
+                    WeightRef& ref = it->second;
+                    if (!ref.quantized()) continue;   // a float half: dense.bin's, read from the arena
+                    const uint64_t bytes = row * (uint64_t) ref.ne1;
+                    const uint8_t* from = (const uint8_t*) gguf.tensor_data(tensor) +
+                                          (half == 0 ? 0 : (uint64_t) first->second.ne1 * row);
+                    void* allocation = nullptr;
+                    auto status = cudaMalloc(&allocation, bytes);
+                    DevicePtr data(allocation);
+                    if (status == cudaSuccess) status = cudaMemcpy(data.get(), from, bytes, cudaMemcpyHostToDevice);
+                    if (status != cudaSuccess) {
+                        err = "native dense upload " + it->first + ": " + cudaGetErrorString(status); return false;
+                    }
+                    max_in = (std::max)(max_in, (int) ne0);
+                    total += bytes;
+                    allocated += alloc_bytes(bytes);
+                    if (layer >= 0) {
+                        if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
+                        per_layer[(size_t) layer] += bytes;
+                    }
+                    if (strata::core::manifest::enabled())
+                        strata::core::manifest::instance().tensors("dense", strata::ggml_type_name((uint32_t) tensor.type), 1, bytes);
+                    pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), DevicePtr()});
+                }
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");

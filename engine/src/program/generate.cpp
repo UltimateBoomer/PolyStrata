@@ -5788,6 +5788,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // a Qwen4-family file's fused same-input projections: their quantized halves are uploaded natively, so their
+        // pack rows are not loaded into the arena either (see NativeDense::add_fused_skip)
+        if (!o.native_dense_gguf.empty() &&
+            !strata::core::NativeDense::add_fused_skip(o.pack, o.native_dense_gguf, skip, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
         if (!o.native_head_gguf.empty()) skip.insert("output.weight");
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
