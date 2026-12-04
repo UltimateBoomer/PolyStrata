@@ -460,6 +460,26 @@ void case_clips() {
             ink_clips(st, stream());
             same_bits(tag + ": the stores", keys.get(), keys2.get());
             same_bits(tag + ": the stores (values)", vals.get(), vals2.get());
+            if (!kv8) {   // the fp16 stores against store_f16() / ink_store_ring() and store_f16_at() of the same rows
+                const int n = kKv * kDim;
+                Dev<uint8_t> k3(cache_bytes(false, cells)), v3(cache_bytes(false, cells)), k4(cache_bytes(false, cells)),
+                    v4(cache_bytes(false, cells));
+                Dev<long long> at(std::vector<long long>{pos, 0});
+                if (ring) {
+                    ink_store_ring(dk2, (uint16_t*) k3.p, n, pos, rows, ring, stream());
+                    ink_store_ring(dv2, (uint16_t*) v3.p, n, pos, rows, ring, stream());
+                } else {
+                    store_f16(dk2, (uint16_t*) k3.p, n, pos, rows, stream());
+                    store_f16(dv2, (uint16_t*) v3.p, n, pos, rows, stream());
+                }
+                store_f16_at(dk2, (uint16_t*) k4.p, n, at.p, rows, ring, stream());
+                store_f16_at(dv2, (uint16_t*) v4.p, n, at.p, rows, ring, stream());
+                const char* plain = ring ? "ink_store_ring()" : "store_f16()";
+                same_bits(tag + ": K stored = " + plain, keys.get(), k3.get());
+                same_bits(tag + ": V stored = " + plain, vals.get(), v3.get());
+                same_bits(tag + ": K stored = store_f16_at()", keys.get(), k4.get());
+                same_bits(tag + ": V stored = store_f16_at()", vals.get(), v4.get());
+            }
             // the K reference, and the rows where the stores put it
             std::vector<double> kref(k.size());
             for (size_t h = 0; h < (size_t) rows * kKv; ++h)
@@ -904,6 +924,18 @@ void case_norms() {
     same_bits("ink_gate_norm_q8 = ink_gate(): the gate", out.get(), out2.get());
     same_bits("ink_gate_norm_q8 = native_add_rms_norm_q8_1(): norm", y.get(), y2.get());
     same_bits("ink_gate_norm_q8 = native_add_rms_norm_q8_1(): q8_1", q.get(), q2.get());
+    // ExpertCard's scratch sizes Q8_1 rows by native_q8_1_bytes(n) * count (kSlots = 32 > MAX_NCOLS = 8)
+    {
+        const int ff = 1152, kSlots = 32;
+        const auto h = randv((size_t) kSlots * ff, 1.0f);
+        Dev<float> dh(h);
+        const size_t row_b = nk::native_q8_1_bytes(ff);
+        Dev<uint8_t> dq(row_b * (size_t) kSlots), dq1(row_b * (size_t) kSlots);
+        nk::native_quantize_q8_1(dh, dq, ff, kSlots, stream());
+        for (int r = 0; r < kSlots; ++r)
+            nk::native_quantize_q8_1(dh + (size_t) r * ff, dq1 + (size_t) r * row_b, ff, 1, stream());
+        same_bits("native_quantize_q8_1 kSlots rows = per-row", dq.get(), dq1.get());
+    }
 }
 
 // The loop controllers: ink_cat_norm(_set)(), ink_ctrl_down() (F32: against ink_cat_norm_set() + gemv_set(), the
@@ -1217,6 +1249,18 @@ void case_small() {
         compare("ink_softcap (cap 30)", keep, ref, 1e-5);
         compare("ink_softcap: the rows past the vocabulary are -inf", std::vector<float>{(float) pads_ok},
                 std::vector<double>{(double) rows * (n_all - n_keep)}, 0.0);
+    }
+    {   // ink_loopcd_extrap: in-place dst[i] += omega * (dst[i] - ref[i]), and omega == 0 no-op
+        const size_t n = 3 * (size_t) kEmbd + 17;
+        const auto dst0 = randv(n, 3.0f), ref0 = randv(n, 3.0f);
+        Dev<float> dd(dst0), dr(ref0);
+        ink_loopcd_extrap(dd, dr, 0.0f, n, stream());
+        compare("ink_loopcd_extrap (omega 0 no-op)", dd.get(), std::vector<double>(dst0.begin(), dst0.end()), 0.0);
+        const float omega = 0.2f;
+        ink_loopcd_extrap(dd, dr, omega, n, stream());
+        std::vector<double> want(n);
+        for (size_t i = 0; i < n; ++i) want[i] = (double) dst0[i] + (double) omega * ((double) dst0[i] - (double) ref0[i]);
+        compare("ink_loopcd_extrap (omega 0.2)", dd.get(), want, 1e-5);
     }
 }
 
@@ -1992,11 +2036,113 @@ void case_cuda_win() {
             std::printf("%-66s %d of %d picks differ  %s\n",
                         fmt("ds_screen type %u: top-1 pick = exact ds_pick()", htype).c_str(), id_bad, nd,
                         id_bad ? "FAIL" : "ok");
+
+            // ds2_screen_topk (Q8_0, Q4_K, Q5_K) + shortlist parity against exact ds2_topk
+            Dev<int32_t> dtki_s(nd * 16), dtki_r(nd * 16), dptki(nd * kDs2TopKSplits * 16);
+            Dev<float> dtkv_s(nd * 16), dtkv_r(nd * 16), dptkv(nd * kDs2TopKSplits * 16);
+            ds2_topk(dbase, (size_t) n_rows, (int) n_rows, nd, dtki_r, dtkv_r, dptki, dptkv, stream());
+            ds2_screen_topk(dapprox, ds_screen_rows(n_rows), n_rows, nd, dhq, dhead, dtki_s, dtkv_s, dptki, dptkv,
+                            stream(), htype);
+            const auto is = dtki_s.get(), ir = dtki_r.get();
+            ++checks;
+            int top1_bad = 0;
+            for (int r = 0; r < nd; ++r) top1_bad += is[(size_t) r * 16] != ir[(size_t) r * 16];
+            if (top1_bad) ++failures;
+            std::printf("%-66s %d of %d top-1 differ  %s\n",
+                        fmt("ds2_screen_topk type %u: top-1 = exact ds2_topk()", htype).c_str(), top1_bad, nd,
+                        top1_bad ? "FAIL" : "ok");
+            if (htype == 13u) {
+                // Shortlist subset of 512 token IDs (including all exact top-1 winners)
+                std::vector<int32_t> sl;
+                for (int r = 0; r < nd; ++r)
+                    if (std::find(sl.begin(), sl.end(), ir[(size_t) r * 16]) == sl.end()) sl.push_back(ir[(size_t) r * 16]);
+                for (int32_t id = 0; (int) sl.size() < 512 && id < (int32_t) n_rows; ++id)
+                    if (std::find(sl.begin(), sl.end(), id) == sl.end()) sl.push_back(id);
+                const int64_t n_sl = (int64_t) sl.size();
+                Dev<int32_t> dsl(sl);
+                Dev<uint8_t> dhead_sl(ds_screen_bytes(kEmbd, n_sl));
+                Dev<float> dapprox_sl((size_t) nd * ds_screen_rows(n_sl));
+                ds_screen_pack(dhead, kEmbd, n_sl, dhead_sl, stream(), htype, dsl);
+                DsScreen sc_sl = sc;
+                sc_sl.head_sc = dhead_sl;
+                sc_sl.n_rows = n_sl;
+                ds_head_base(sc_sl, dhq, nd, dapprox_sl, stream());
+                ds2_screen_topk(dapprox_sl, ds_screen_rows(n_sl), n_sl, nd, dhq, dhead, dtki_s, dtkv_s, dptki, dptkv,
+                                stream(), htype, dsl);
+                const auto isl = dtki_s.get();
+                ++checks;
+                int sl_bad = 0;
+                for (int r = 0; r < nd; ++r) sl_bad += isl[(size_t) r * 16] != ir[(size_t) r * 16];
+                if (sl_bad) ++failures;
+                std::printf("%-66s %d of %d top-1 differ  %s\n",
+                            "ds2_screen_topk Q5_K + shortlist: top-1 = exact", sl_bad, nd, sl_bad ? "FAIL" : "ok");
+            }
         }
     }
 }
 
 // ---- the list ----
+
+// A prompt's controller after its down product: ink_ctrl_up_gate() against lin_pair()'s launches for it (gemm_f32()'s
+// two products, after bf16_to_f32() for BF16 matrices, then ink_gate()), byte for byte, at row counts around the
+// prompt calls' and in place (out = cur, as the FFN's controller writes it); and against the reference.  The bits are
+// hipblasSgemm's where gemm_f32() calls it (HIP): CUDA's cuBLAS sums in another order, so there it is checked against
+// the reference only.
+void case_ctrl_up_gate() {
+    void* blas = blas_create(stream());
+    constexpr std::pair<int, int> cases[] = {{32, kEmbd}, {33, kEmbd}, {100, kEmbd}, {777, kEmbd},
+                                             {1024, kEmbd}, {2048, kEmbd}, {3001, kEmbd}, {100, kEmbd + 32}};
+    for (const bool bf : {false, true})
+        for (const auto [rows, embd] : cases) {
+            const auto cur = randv((size_t) rows * embd, 1.0f), msg = randv((size_t) rows * embd, 0.5f),
+                       chv = randv((size_t) rows * kRank, 1.0f);
+            auto gain = randv((size_t) embd * kRank, 0.1f), forget = randv((size_t) embd * kRank, 0.1f);
+            std::vector<uint16_t> gb, fb;
+            if (bf) bf16_of(std::vector<float>(gain), gb, gain), bf16_of(std::vector<float>(forget), fb, forget);
+            Dev<float> dcur(cur), dmsg(msg), dch(chv), dg(gain), df(forget), gv((size_t) rows * embd),
+                fv((size_t) rows * embd), out((size_t) rows * embd), out2((size_t) rows * embd), wide(gain.size());
+            Dev<uint16_t> dgb(bf ? gb : std::vector<uint16_t>(1)), dfb(bf ? fb : std::vector<uint16_t>(1));
+            if (bf) {
+                bf16_to_f32(dgb, wide, gain.size(), stream());
+                gemm_f32(blas, wide, dch, gv, kRank, embd, embd, rows);
+                bf16_to_f32(dfb, wide, forget.size(), stream());
+                gemm_f32(blas, wide, dch, fv, kRank, embd, embd, rows);
+            } else {
+                gemm_f32(blas, dg, dch, gv, kRank, embd, embd, rows);
+                gemm_f32(blas, df, dch, fv, kRank, embd, embd, rows);
+            }
+            ink_gate(dcur, dmsg, gv, fv, out2, (size_t) rows * embd, stream());
+            const void* gw = bf ? (const void*) dgb.p : (const void*) dg.p;
+            const void* fw = bf ? (const void*) dfb.p : (const void*) df.p;
+            if (!ink_ctrl_up_gate(dcur, dmsg, dch, gw, fw, out, embd, kRank, rows, stream(), bf)) {
+                ++failures;
+                std::printf("ink_ctrl_up_gate: refused Inkling 2 Mini's shape  FAIL\n");
+                continue;
+            }
+            const auto got = out.get();
+            const std::string what = fmt("ink_ctrl_up_gate %s, %d rows of %d", bf ? "BF16" : "F32", rows, embd);
+#if defined(__HIPCC__)
+            same_bits(what + " = gemm_f32() x2 + ink_gate()", got, out2.get());
+#endif
+            // in place: the FFN's controller writes its cur
+            ink_ctrl_up_gate(dcur, dmsg, dch, gw, fw, dcur, embd, kRank, rows, stream(), bf);
+            same_bits(what + ", out = cur", dcur.get(), got);
+            if (rows > 100) continue;
+            std::vector<double> ref((size_t) rows * embd);
+            for (int t = 0; t < rows; ++t)
+                for (int i = 0; i < embd; ++i) {
+                    double g = 0, f = 0;
+                    for (int k = 0; k < kRank; ++k) {
+                        g += (double) gain[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
+                        f += (double) forget[(size_t) i * kRank + k] * chv[(size_t) t * kRank + k];
+                    }
+                    const size_t at = (size_t) t * embd + i;
+                    ref[at] = h_gate(cur[at], msg[at], g, f);
+                }
+            compare(what + " against the reference", got, ref, 2e-5);
+        }
+    blas_destroy(blas);
+}
 
 struct Case {
     const char* name;
@@ -2014,6 +2160,7 @@ const Case kCases[] = {
     {"mix", case_mix},
     {"norms", case_norms},
     {"controllers", case_controllers},
+    {"ctrl_up_gate", case_ctrl_up_gate},
     {"situ", case_situ},
     {"router", case_router},
     {"small", case_small},
@@ -2022,14 +2169,139 @@ const Case kCases[] = {
     {"cuda_win", case_cuda_win},
 };
 
+template <class F> float bench_us(F&& f, int reps = 200) {
+    cudaStream_t st = (cudaStream_t) stream();
+    f();
+    ck(cudaStreamSynchronize(st), "bench warm-up");
+    cudaGraph_t gr;
+    cudaGraphExec_t ex;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "bench capture");
+    for (int i = 0; i < reps; ++i) f();
+    ck(cudaStreamEndCapture(st, &gr), "bench end capture");
+    ck(cudaGraphInstantiate(&ex, gr, 0), "bench instantiate");
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    float best = 1e30f;
+    for (int i = 0; i < 6; ++i) {
+        ck(cudaEventRecord(e0, st), "rec0");
+        ck(cudaGraphLaunch(ex, st), "launch");
+        ck(cudaEventRecord(e1, st), "rec1");
+        ck(cudaEventSynchronize(e1), "sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+        if (i) best = std::min(best, ms);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaGraphExecDestroy(ex);
+    cudaGraphDestroy(gr);
+    return best * 1e3f / reps;
+}
+
+int run_bench() {
+    double total_us = 0.0;
+    // 1. BF16 loop controllers (rows=4, DSpark verify shape)
+    {
+        const int rows = 4;
+        std::vector<Dev<float>> dcur, dmsg, ch, out;
+        std::vector<Dev<uint16_t>> ddown, dgain, dforget;
+        const float* cp[3];
+        const float* mp[3];
+        const float* chs[3];
+        const void* dp[3];
+        const void* gw[3];
+        const void* fw[3];
+        float* chp[3];
+        float* op[3];
+        for (int j = 0; j < 3; ++j) {
+            dcur.emplace_back(randv((size_t) rows * kEmbd, 1.0f));
+            dmsg.emplace_back(randv((size_t) rows * kEmbd, 0.5f));
+            ch.emplace_back((size_t) rows * kRank);
+            out.emplace_back((size_t) rows * kEmbd);
+            std::vector<uint16_t> bd, bg, bf;
+            std::vector<float> wd, wg, wf;
+            bf16_of(randv((size_t) kRank * 2 * kEmbd, 0.02f), bd, wd);
+            bf16_of(randv((size_t) kEmbd * kRank, 0.1f), bg, wg);
+            bf16_of(randv((size_t) kEmbd * kRank, 0.1f), bf, wf);
+            ddown.emplace_back(bd);
+            dgain.emplace_back(bg);
+            dforget.emplace_back(bf);
+            cp[j] = dcur.back(), mp[j] = dmsg.back(), chp[j] = ch.back(), chs[j] = ch.back(), op[j] = out.back();
+            dp[j] = ddown.back().p, gw[j] = dgain.back().p, fw[j] = dforget.back().p;
+        }
+        const float us_down =
+            bench_us([&] { ink_ctrl_down(cp, mp, dp, chp, 3, kEmbd, kRank, rows, stream(), true); });
+        const float us_gate =
+            bench_us([&] { ink_control3_gate_rows(cp, mp, chs, gw, fw, op, kEmbd, kRank, rows, stream(), 3, true); });
+        std::printf("bench ink_ctrl_down     bf16 r=4  %8.2f us\n", us_down);
+        std::printf("bench ink_control3_gate bf16 r=4  %8.2f us\n", us_gate);
+        total_us += us_down + us_gate;
+    }
+    // 2. ink_conv_mix (rows=1 & rows=4, 4 states, 1 query + norm + q8) + ink_moe_conv_mix (rows=1)
+    {
+        const int rows = 4;
+        Dev<float> dx(randv((size_t) rows * kEmbd, 1.0f)), dacc(randv((size_t) rows * kEmbd, 1.0f));
+        Dev<float> db0(randv((size_t) rows * kEmbd, 1.0f)), db1(randv((size_t) rows * kEmbd, 1.0f));
+        Dev<float> db2(randv((size_t) rows * kEmbd, 1.0f)), dst(randv((size_t) (kTaps - 1) * kEmbd, 1.0f));
+        Dev<float> dw(randv((size_t) kEmbd * kTaps, 0.5f)), dq(randv(kEmbd, 1.0f)), dnw(randv(kEmbd, 0.2f, 1.0f));
+        Dev<float> ao((size_t) rows * kEmbd), mo((size_t) rows * kEmbd), yn((size_t) rows * kEmbd);
+        Dev<uint8_t> q8(nk::native_q8_1_bytes(kEmbd, rows));
+        InkStates st;
+        st.p[st.n++] = db0, st.p[st.n++] = db1, st.p[st.n++] = db2, st.p[st.n++] = dacc;
+        float* mop[1] = {mo};
+        const float us_cm1 = bench_us([&] {
+            ink_conv_mix(dx, dst, dw, ao, dacc, nullptr, 1.f, 0, kTaps, st, dq, 1, mop, kEmbd, dnw, yn, kEps,
+                         stream(), q8, false);
+        });
+        const float us_cm4 = bench_us([&] {
+            ink_conv_mix_rows(dx, dst, dw, ao, dacc, nullptr, 1.f, 0, kTaps, st, dq, 1, mop, kEmbd, rows, dnw, yn,
+                              kEps, stream(), q8, false);
+        });
+        Dev<float> dmx(randv((size_t) kUsed * kEmbd, 1.0f)), dmw(randv(kUsed, 0.125f));
+        Dev<float> dmsc(randv(kExperts, 1.0f)), dfo(kEmbd);
+        Dev<int> dmids(std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7});
+        const float us_mcm = bench_us([&] {
+            ink_moe_conv_mix(dmx, dmw, dmsc, dmids, kUsed, dfo, dst, dw, ao, dacc, 1.f, kTaps, st, dq, 1, mop, kEmbd,
+                             dnw, yn, kEps, stream(), q8);
+        });
+        std::printf("bench ink_conv_mix      r=1       %8.2f us\n", us_cm1);
+        std::printf("bench ink_conv_mix_rows r=4       %8.2f us\n", us_cm4);
+        std::printf("bench ink_moe_conv_mix  r=1       %8.2f us\n", us_mcm);
+        total_us += us_cm1 + us_cm4 + us_mcm;
+    }
+    // 3. DSpark long-context full attention (16K keys, 4 rows)
+    {
+        const int rows = 4, cap = 16384, pos0 = 16000;
+        Dev<float> dq(randv((size_t) rows * kHeads * kDim, 1.0f));
+        Dev<uint16_t> kc((size_t) cap * kKv * kDim), vc((size_t) cap * kKv * kDim);
+        Dev<float> part(ds_attend_floats(kKv)), aout((size_t) rows * kHeads * kDim);
+        Dev<uint8_t> aq(nk::native_q8_1_bytes(kHeads * kDim, rows));
+        const DsPos p{nullptr, pos0};
+        const float sc = 1.f / std::sqrt((float) kDim);
+        const float us_ds =
+            bench_us([&] { ds_attend(dq, kc, vc, nullptr, cap, p, 0, rows, kHeads, kKv, sc, part, aout, stream(), aq); },
+                     50);
+        std::printf("bench ds_attend 16K     r=4       %8.2f us\n", us_ds);
+        total_us += us_ds;
+    }
+    std::printf("RSI_STAGE1_US=%.3f\n", total_us);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> only;
+    bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--list") {
             for (const Case& c : kCases) std::printf("%s\n", c.name);
             return 0;
+        }
+        if (std::string(argv[i]) == "--bench") {
+            do_bench = true;
+            continue;
         }
         bool known = false;
         for (const Case& c : kCases) known = known || std::string(c.name) == argv[i];
@@ -2046,6 +2318,7 @@ int main(int argc, char** argv) {
         std::printf("poly_inkling2_test: no card\n");
         return 77;
     }
+    if (do_bench) return run_bench();
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
 #if defined(__HIPCC__)

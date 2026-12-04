@@ -2,7 +2,29 @@
 // Included only by STRATA_ENABLE_HIP builds (the hip_compat directory precedes the ROCm includes on the
 // include path).  It maps the CUDA driver API surface strata-poly uses for its virtual-memory-managed VRAM
 // (cuMemCreate, cuMemMap, ...) onto HIP's memory management API, which the HIP runtime provides.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <hip/hip_runtime.h>
+#if defined(_WIN32)
+#ifdef far
+#undef far
+#endif
+#ifdef near
+#undef near
+#endif
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef IN
+#undef IN
+#endif
+#endif
 
 // ROCm gives the VRAM of a released handle back only when the addresses it was mapped at are freed, and frees only
 // a whole reservation (#13): Engine::vmm_unmap() reserves the addresses again for the pieces it keeps.  Measured on
@@ -21,7 +43,9 @@
 // ROCm 7.2.4 under WSL2 (librocdxg 1.2.2, an RX 9070 XT) refuses hipMemSetAccess (hipErrorInvalidValue) on a piece
 // mapped after a larger one in the same reservation - 64 MiB then 1 MiB, 2 then 1, 64 then 4 - while pieces of one
 // size always pass (64 + 64, 8 + 8, 1 + 1 MiB): the expert cache lost its shorter last piece, and an attention cache
-// grown to its reservation's end failed.  Under WSL (Engine::vmm_map()) every piece of a reservation is one size.
+// grown to its reservation's end failed.  Native ROCm 7.2.4 (/dev/kfd) refuses the shorter last piece of the expert cache
+// the same way.  Under WSL (Engine::vmm_map()) every piece of every reservation is one size; on native Linux only the
+// expert cache's.
 #if !defined(_WIN32)
 #define STRATA_VMM_EQUAL_PIECES 1
 #endif
