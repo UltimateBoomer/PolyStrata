@@ -826,6 +826,24 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // An in-file MTP block: `nextn_predict_layers` blocks follow the trunk (Qwen4-35B-A3B writes blk.40 of 41).  The
+    // trunk is what this engine loads: that block's head is hyper-connection wide (`nextn.hnorm` [hc_dim],
+    // `nextn.hc_head_*`) where the packed drafter has a plain `shared_head_norm` over n_embd, so drafting runs from a
+    // pack or not at all, and the block's tensors stay unread - an unnamed blk.* tensor is not an error for this family.
+    // The count is kept for the metadata that lists blocks rather than trunk layers (`attention.compress_ratios`).
+    int64_t nextn = 0;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL ||
+            (int64_t) v->u < 0)
+            return p + "nextn_predict_layers is not a count";
+        nextn = (int64_t) v->u;
+        if (nextn >= g.n_layers)
+            return p + "nextn_predict_layers = " + std::to_string(nextn) + " is not smaller than block_count = " +
+                   std::to_string(g.n_layers);
+        g.n_layers -= nextn;
+    }
+    const int64_t n_blocks = g.n_layers + nextn;   // the file's block_count: the trunk, then any MTP blocks
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -863,9 +881,11 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // one entry per trunk layer, or per block when the file also lists its MTP block(s) (Qwen4-35B-A3B: 41)
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) n_blocks) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+                   " layers" + (nextn ? " (or for all " + std::to_string(n_blocks) + " blocks, the MTP block included)" : "");
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.

@@ -5643,6 +5643,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                // g.n_layers is the TRUNK (a file with nextn_predict_layers blocks after it): its MTP block's tensors
+                // are not layers this engine reads (see NativeDense::set_trunk_layers)
+                strata::core::NativeDense::set_trunk_layers(g.n_layers);
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
@@ -5785,6 +5788,13 @@ int main(int argc, char** argv) {
     if (!o.keep_canonical) {
         if (!o.native_dense_gguf.empty() &&
             !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        // a Qwen4-family file's fused same-input projections: their quantized halves are uploaded natively, so their
+        // pack rows are not loaded into the arena either (see NativeDense::add_fused_skip)
+        if (!o.native_dense_gguf.empty() &&
+            !strata::core::NativeDense::add_fused_skip(o.pack, o.native_dense_gguf, skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }

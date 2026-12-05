@@ -36,6 +36,10 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// The trunk's layer count: tensors of `blk.<n>.*` at or past it are an in-file MTP block's (a Qwen4 model carries
+    /// one after its trunk) and no reader of this engine asks for them, so they are neither uploaded nor priced.
+    /// Process-wide, set once from the model's geometry before any load; -1 (unset) = every block is a trunk layer.
+    static void set_trunk_layers(int64_t n);
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, each matrix rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
     /// hyper-connection rows `load` copies too) - reading the GGUF headers and `table`
@@ -46,6 +50,12 @@ public:
     /// the native kernel also reads, e.g. OrcaRouter's IQ3_XXS) serves the PLE from that row, so it is taken out
     /// of `skip` and `load` does not upload the GGUF key over it.  A quantized row leaves `skip` unchanged.
     static bool keep_unquantized_ple_key(const std::string& pack_dir, std::set<std::string>& skip, std::string& err);
+    /// A Qwen4-family file may carry a same-input pair of projections as ONE GGUF tensor (`attn_qkv_gate`,
+    /// `ssm_beta_alpha`, `hc_*_down_inject`): `load` uploads the halves the pack holds natively from its row ranges, so
+    /// their pack rows must be in `skip` - the arena does not hold them (`served_names` cannot see them: neither half is a
+    /// tensor of the file).  A half the pack holds as a float (BF16 in dense.bin) is left alone.
+    static bool add_fused_skip(const std::string& pack_dir, const std::vector<std::string>& shards,
+                               std::set<std::string>& skip, std::string& err);
     /// STRATA_HC_Q8=1: the hyper-connection down / up projections of the layers live only as Q8_0 (the bf16 copy is not
     /// loaded: `add_hc_skip` puts their rows in the arena's skip set, `load` quantizes them from the pack file).
     /// Whether the GGUF shards carry the hyper-connection down / up projections as Q8_0 (an Unsloth UD-* file; the GSQ-RCO packs keep them

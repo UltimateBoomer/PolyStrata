@@ -60,15 +60,33 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    // An in-file MTP block: `nextn_predict_layers` blocks follow the trunk (qwen35moe: blk.40 of 41; Qwen4-35B-A3B:
+    // the same, with a hyper-connection wide head this engine has no drafter for).  The TRUNK is what the layers,
+    // the kernels and the layer split are about, so n_layers is block_count minus them for both families; only the
+    // qwen35moe engine runs the block, so only that family records it in n_mtp_layers (its helpers and `has_mtp`).
+    int64_t nextn = 0;
+    if (const strata::MetaValue* v = meta.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == strata::MetaType::F32 || v->type == strata::MetaType::F64 ||
+            v->type == strata::MetaType::BOOL || (int64_t) v->u < 0) {
+            err = p + "nextn_predict_layers is not a count";
+            return false;
+        }
+        nextn = (int64_t) v->u;
+        if (nextn >= block_count) {
+            err = p + "nextn_predict_layers = " + std::to_string(nextn) + " is not smaller than block_count = " +
+                  std::to_string(block_count);
+            return false;
+        }
+    }
     if (family == strata::ModelFamily::Qwen35Moe) {
-        num("nextn_predict_layers", g.n_mtp_layers);
+        g.n_mtp_layers = nextn;
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
-                                                               g.n_mtp_layers, g.qsa_interval, g.n_head);
+                                                               nextn, g.qsa_interval, g.n_head);
         if (!per_err.empty()) { err = per_err; return false; }
         per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count_kv", block_count,
-                                                  g.n_mtp_layers, g.qsa_interval, g.n_head_kv);
+                                                  nextn, g.qsa_interval, g.n_head_kv);
         if (!per_err.empty()) { err = per_err; return false; }
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
@@ -78,7 +96,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
-    g.n_layers = block_count - g.n_mtp_layers;
+    g.n_layers = block_count - nextn;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
