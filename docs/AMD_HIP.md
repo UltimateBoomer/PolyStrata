@@ -600,7 +600,7 @@ before it installs a model.
 ## Community-validated cards
 
 Run by their owners, not on the maintainers' machines. Setup accepts them like gfx1100 and gfx1201. A hipBLASLt table ships
-for gfx1200; gfx1101 has none (make one with [Tuning table](#tuning-table) and compare the prompt speed).
+for gfx1200 and one for gfx1101 (the rdna3 packages; or make one with [Tuning table](#tuning-table) and compare the prompt speed).
 
 > **Measured on:** the machine in each row, Coder IQ1_M, MTP, owner-calibrated tables.
 
